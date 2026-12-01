@@ -399,7 +399,10 @@ def generate_btech_dmr6x2pro_artifacts(
         contact_entries.append((idx, name[:16], ctype, cid, rxtone))
         tg_id_to_contact_idx[cid] = idx
 
-    # Slots 1001+: Extended Georgia, Vidalia Supergroup, SCHEART PRN, BrandMeister Talkgroups
+    # Slots 988..1000: Extended Georgia, Vidalia Supergroup, SCHEART PRN, BrandMeister Talkgroups
+    # Stored inside Contact Bank 0 (1..1000) so every digital channel contact_index (< 1000) maps
+    # directly into the first 100,000-byte SPI flash contact block (0x02680000) without crossing
+    # the unmapped 0x186a0..0x20000 sector gap.
     extended_tgs = [
         (3113, "3113_GA_STATE"),
         (31130, "31130_GA_ARES"),
@@ -415,7 +418,9 @@ def generate_btech_dmr6x2pro_artifacts(
         (27502, "27502_PRN_CHT2"),
         (99, "99_DMR_SIMPLEX"),
     ]
-    ext_idx = 1001
+    ext_start_idx = 1000 - len(extended_tgs) + 1  # 988..1000 (1-based)
+    contact_entries = [c for c in contact_entries if c[0] < ext_start_idx]
+    ext_idx = ext_start_idx
     for tg_id, tg_name in extended_tgs:
         if tg_id not in tg_id_to_contact_idx:
             contact_entries.append((ext_idx, tg_name, "Group", tg_id, "-"))
@@ -438,9 +443,9 @@ def generate_btech_dmr6x2pro_artifacts(
             elif line.startswith("# Table of channel zones."):
                 cur_sec = None
                 continue
-            if cur_sec == "DIG" and line.strip() and not line.startswith("#"):
+            if cur_sec == "DIG" and line.strip() and not line.startswith("#") and not line.startswith("Digital"):
                 orig_dig_lines.append(line)
-            elif cur_sec == "ANA" and line.strip() and not line.startswith("#"):
+            elif cur_sec == "ANA" and line.strip() and not line.startswith("#") and not line.startswith("Analog"):
                 orig_ana_lines.append(line)
 
     # If no live pull conf, provide default original lines
@@ -628,7 +633,28 @@ def generate_btech_dmr6x2pro_artifacts(
         # Clean up temporary device.img
         compiled_device_img.unlink()
 
-    # 3. Update channel bitmap at OFFSET_CHAN_MAP = 0x070a40
+    # 3. Inject the 13 extended CSRA/SCHEART/BrandMeister Group Call talkgroups into
+    # Contact Bank 0 (0x080640) and its mirror Bank 1 (0x0a0640) at slots 988..1000 (0-based 987..999)
+    for idx_1based, tg_name, ctype, tg_id, _ in contact_entries:
+        if idx_1based >= ext_start_idx:
+            c_idx = idx_1based - 1
+            rec = bytearray(100)
+            rec[0] = 1 if ctype == "Group" else 0
+            name_bytes = tg_name.replace("_", " ").encode("ascii")[:16]
+            rec[1 : 1 + len(name_bytes)] = name_bytes
+            id_str = f"{tg_id:08d}"
+            rec[35] = int(id_str[0:2], 16)
+            rec[36] = int(id_str[2:4], 16)
+            rec[37] = int(id_str[4:6], 16)
+            rec[38] = int(id_str[6:8], 16)
+            rec[39] = 0
+            # Write to Contact Bank 0 (0x080640) and mirror Bank 1 (0x0a0640)
+            off0 = 0x080640 + c_idx * 100
+            off1 = 0x0A0640 + c_idx * 100
+            base_raw[off0 : off0 + 100] = rec
+            base_raw[off1 : off1 + 100] = rec
+
+    # 4. Update channel bitmap at OFFSET_CHAN_MAP = 0x070a40
     for ch_idx in list(range(130, 166)) + list(range(200, 232)):
         base_raw[0x070A40 + ch_idx // 8] |= (1 << (ch_idx % 8))
 
@@ -653,6 +679,13 @@ def generate_btech_dmr6x2pro_artifacts(
     # 6. Update Intro Line 1 at OFFSET_SETTINGS + 0x600 = 0x071c00 (preserve case, null-padded)
     intro_bytes = intro_line1.encode("ascii")[:14].ljust(16, b"\x00")
     base_raw[0x071C00 : 0x071C10] = intro_bytes
+
+    # 7. RF Hygiene / Hot-Mic Guard (BTECH DMR-6X2 PRO General Settings @ 0x071600 -> flash 0x02500000):
+    # Explicitly force VOX Level (offset +0x0c) OFF (0x00) and remap funcKeyCLong (offset +0x43)
+    # from VOX (0x07) to Off (0x00) to prevent accidental hot-mic key-ups on channel switch.
+    base_raw[0x07160C] = 0x00
+    if base_raw[0x071643] == 0x07:
+        base_raw[0x071643] = 0x00
 
     img_path.write_bytes(base_raw)
 

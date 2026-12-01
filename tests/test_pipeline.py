@@ -6,8 +6,14 @@ import json
 import subprocess
 from pathlib import Path
 
-from csra_radio.cli import _record_pre_flash_backup_manifest, decode_morse, encode_morse
+from csra_radio.cli import (
+    _record_pre_flash_backup_manifest,
+    _wait_for_btech_reboot,
+    decode_morse,
+    encode_morse,
+)
 from csra_radio.detector import (
+    DetectedRadioDevice,
     inspect_btech_image_header,
     inspect_uv5r_image_metadata,
 )
@@ -148,6 +154,59 @@ def test_mandatory_pre_flash_backup_guard_and_windows_suite() -> None:
         assert len(manifest_data["sha256"]) == 64
 
 
+def test_btech_vox_hardening_in_generated_image() -> None:
+    """Verify generated BTECH DMR-6X2 PRO image pins VOX OFF and disables funcKeyCLong VOX toggle."""
+    btech_img = REPO_ROOT / "data" / "generated" / "dmrconfig" / "CSRA_W4DV_DMR6X2PRO.img"
+    raw = btech_img.read_bytes()
+    assert len(raw) == BTECH_EXPECTED_IMAGE_SIZE
+    # 0x07160c -> flash 0x0250000c (VOX Level: 0x00 = Off)
+    assert raw[0x07160C] == 0x00, f"Expected VOX OFF (0x00), got {raw[0x07160C]:#x}"
+    # 0x071643 -> flash 0x02500043 (funcKeyCLong: 0x00 = Off, not 0x07 = VOX)
+    assert raw[0x071643] == 0x00, f"Expected funcKeyCLong Off (0x00), got {raw[0x071643]:#x}"
+    # Contact bitmap (0x080140) and Contact Bank 0 (0x080640) intact
+    assert raw[0x080140:0x080150] == b"\x00" * 16
+    assert raw[0x080640:0x08064F] == b"\x0131665 TGIF ALL"
+
+
+def test_wait_for_btech_reboot_handles_disconnect_and_reenumeration() -> None:
+    """Verify _wait_for_btech_reboot waits for USB bus:dev drop/change before proceeding."""
+    from unittest import mock
+
+    old_dev = DetectedRadioDevice(
+        vid="28e9",
+        pid="018a",
+        family="anytone_btech_dmr",
+        model="BTECH DMR-6X2 PRO",
+        protocol="dmrconfig_serial",
+        tty_port="/dev/ttyACM0",
+        usb_bus_dev="003:007",
+    )
+    new_dev = DetectedRadioDevice(
+        vid="28e9",
+        pid="018a",
+        family="anytone_btech_dmr",
+        model="BTECH DMR-6X2 PRO",
+        protocol="dmrconfig_serial",
+        tty_port="/dev/ttyACM0",
+        usb_bus_dev="003:008",
+    )
+    # Simulate old bus:dev lingering for 2 polls, disconnecting for 2 polls, then re-enumerating on 003:008
+    sequence = [[old_dev], [old_dev], [], [], [new_dev]]
+    call_idx = {"n": 0}
+
+    def fake_scan() -> list[DetectedRadioDevice]:
+        idx = min(call_idx["n"], len(sequence) - 1)
+        call_idx["n"] += 1
+        return sequence[idx]
+
+    with mock.patch("csra_radio.cli.scan_connected_radios", side_effect=fake_scan), mock.patch(
+        "csra_radio.cli.time.sleep"
+    ):
+        port = _wait_for_btech_reboot("003:007", disconnect_timeout_s=5.0, reconnect_timeout_s=5.0, poll_interval_s=0.01, settle_s=0.01)
+    assert port == "/dev/ttyACM0"
+    assert call_idx["n"] == 5, f"Expected 5 scan polls (must not match stale bus 003:007), got {call_idx['n']}"
+
+
 if __name__ == "__main__":
     import sys
 
@@ -159,7 +218,9 @@ if __name__ == "__main__":
         test_generated_codeplug_binaries_verify_cleanly,
         test_morse_phreak_codec,
         test_mandatory_pre_flash_backup_guard_and_windows_suite,
+        test_btech_vox_hardening_in_generated_image,
+        test_wait_for_btech_reboot_handles_disconnect_and_reenumeration,
     ):
         fn()
         print(f"[PASS] {fn.__name__}")
-    print("All 6 test suites passed!")
+    print("All 8 test suites passed!")

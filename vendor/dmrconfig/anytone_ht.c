@@ -611,6 +611,14 @@ static void anytone_ht_upload(radio_device_t *radio, int cont_flag)
         unsigned addr = f->address;
         unsigned nbytes = f->length;
 
+        if (addr == 0x02680000) {
+            static const unsigned char ff16[16] = {
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff
+            };
+            serial_write_region(0x0267fff0, (unsigned char*)ff16, 16);
+        }
+
         while (nbytes > 0) {
             unsigned n = (nbytes > 64) ? 64 : nbytes;
 
@@ -634,6 +642,13 @@ static void anytone_ht_upload(radio_device_t *radio, int cont_flag)
         fprintf(stderr, "Should be %u; check anytone_ht-map.h!\n", file_offset);
         exit(-1);
     }
+
+    // Re-commit the Contact Validity Bitmap (0x02640000, 0x500 bytes) after the
+    // main upload loop: the 0x0267fff0 boundary flush required before Contact Bank 0
+    // (0x02680000) falls inside the 0x02640000..0x0267ffff flash block on D6X2UV2
+    // and erases 0x02640000 back to 0xFF. Writing 0x02640000 last ensures both
+    // Contact Bank 0 and the Contact Bitmap persist cleanly across reboot.
+    serial_write_region(0x02640000, &radio_mem[OFFSET_CONTACT_MAP], 0x500);
 
     //
     // Build and upload a map of IDs to contacts.
@@ -1618,9 +1633,11 @@ static void setup_channel(radio_device_t *radio, int i, int mode, char *name,
     ch->slot2               = (timeslot == 2);
     ch->color_code          = colorcode;
     ch->tx_permit           = admit;
-    ch->contact_index       = contact - 1;
+    ch->contact_index       = (contact > 0) ? (contact - 1) : 0;
     ch->group_list_index    = grouplist - 1;
     ch->custom_ctcss        = 251.1 * 10;
+    ch->dcs_transmit        = 17;
+    ch->dcs_receive         = 17;
 
     if (radio == &radio_dmr6x2 || radio == &radio_dmr6x2pro) {
         // Radio DMR-6x2 / DMR-6X2 PRO has eight scan lists per channel.

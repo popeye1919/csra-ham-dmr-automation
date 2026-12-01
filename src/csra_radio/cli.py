@@ -195,6 +195,44 @@ def _record_pre_flash_backup_manifest(backup_img: Path, radio_type: str, source_
     return manifest_path
 
 
+def _wait_for_btech_reboot(
+    prev_bus_dev: str | None,
+    disconnect_timeout_s: float = 8.0,
+    reconnect_timeout_s: float = 35.0,
+    poll_interval_s: float = 0.5,
+    settle_s: float = 2.0,
+) -> str | None:
+    """
+    Wait for a BTECH DMR-6X2 PRO to complete its post-read USB reboot cycle.
+
+    After `dmrconfig -r` sends `END`, the radio keeps its pre-reboot USB bus:dev
+    enumeration alive for ~1-2s before dropping USB and re-enumerating on a new
+    device number. Wait for the old bus:dev to vanish (or change) before waiting
+    for the new `/dev/ttyACM*` port to come online.
+    """
+    saw_reboot = False
+    disconnect_deadline = time.monotonic() + disconnect_timeout_s
+    while time.monotonic() < disconnect_deadline:
+        cur = [d for d in scan_connected_radios() if d.family == "anytone_btech_dmr"]
+        if not cur:
+            saw_reboot = True
+            break
+        if prev_bus_dev and all(d.usb_bus_dev != prev_bus_dev for d in cur):
+            saw_reboot = True
+            break
+        time.sleep(poll_interval_s)
+
+    reconnect_deadline = time.monotonic() + reconnect_timeout_s
+    while time.monotonic() < reconnect_deadline:
+        cur = [d for d in scan_connected_radios() if d.family == "anytone_btech_dmr" and d.tty_port]
+        if cur:
+            if not saw_reboot or not prev_bus_dev or cur[0].usb_bus_dev != prev_bus_dev:
+                time.sleep(settle_s)
+                return cur[0].tty_port
+        time.sleep(poll_interval_s)
+    return None
+
+
 def cmd_flash(args: argparse.Namespace) -> int:
     """
     Flash compiled codeplugs to connected BTECH DMR-6X2 PRO and/or Baofeng UV-5R.
@@ -216,6 +254,7 @@ def cmd_flash(args: argparse.Namespace) -> int:
             print(f"      1. {dmrconfig_bin} -r && mv device.img {backup_dir}/btech_pre_flash_{ts}.img")
             print(f"      2. {dmrconfig_bin} -w {img_path}")
         else:
+            prev_bus_dev = btech_devs[0].usb_bus_dev
             pre_backup = backup_dir / f"btech_pre_flash_{ts}.img"
             print(f"[*] [STEP 1/2: MANDATORY PRE-FLASH BACKUP] Pulling current image from {btech_devs[0].model}...")
             subprocess.run([str(dmrconfig_bin), "-r"], cwd=str(backup_dir), check=True)
@@ -228,11 +267,12 @@ def cmd_flash(args: argparse.Namespace) -> int:
             print(f"[+] Pre-flash backup locked & SHA-256 verified: {pre_backup} ({manifest_path.name})")
 
             print("[*] Waiting for BTECH DMR-6X2 PRO to complete post-read reboot cycle...")
-            for _ in range(25):
-                time.sleep(1.0)
-                if any(d.family == "anytone_btech_dmr" for d in scan_connected_radios()):
-                    time.sleep(2.0)
-                    break
+            reconnected_port = _wait_for_btech_reboot(prev_bus_dev)
+            if not reconnected_port:
+                raise RuntimeError(
+                    "BTECH DMR-6X2 PRO did not re-enumerate on USB after pre-flash backup. "
+                    "Check cable/power and retry."
+                )
 
             print(f"[*] [STEP 2/2: FLASH] Counting to Three (not Four, nor Two) and flashing {img_path}...")
             subprocess.run([str(dmrconfig_bin), "-w", str(img_path)], check=True)
